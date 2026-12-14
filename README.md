@@ -1,280 +1,219 @@
-# Homelab Server
+# homelab-nkv
 
-A production-style homelab built on Proxmox VE, featuring network segmentation with VLANs, a virtualized OPNsense firewall/router, a full observability stack (metrics + logs), and self-hosted services. Designed as a hands-on environment for learning network engineering, systems administration, and security operations with real-world infrastructure patterns.
+**A home lab that behaves like a small production environment.** Proxmox VE hosts a virtualized OPNsense firewall, a segmented 802.1Q network, a Docker-based observability stack, and a set of self-hosted services — all documented, including the failures.
 
-**Owner:** Alexandr Tuceac ([nkv-alex](https://github.com/nkv-alex))
+**Built by:** Alexandr Tuceac · [@nkv-alex](https://github.com/nkv-alex) · nakinov72@gmail.com
 
-## Project Overview
+---
 
-This homelab is my personal learning and experimentation platform. The goal is to build and operate infrastructure the way it is done in real environments: segmented networks, explicit firewall policies, observability, documented changes, and reproducible services.
+## At a glance
 
-Every component is documented from scratch, including the mistakes and fixes, so the repo doubles as both a build log and a troubleshooting reference.
+| | |
+|---|---|
+| Hypervisor | Proxmox VE 9.1.7 on HP EliteDesk G4 600 (i5-8500, 32 GB RAM) |
+| Routing / firewall | OPNsense 25.1 (VM 101), 4 active VLANs + management |
+| Application host | Ubuntu Server 24.04 LTS (VM 100), Docker Engine + Portainer |
+| Observability | Prometheus · Grafana · Node Exporter · SNMP Exporter · Loki · Alloy · Uptime Kuma |
+| Network services | Pi-hole (DNS/DHCP-ad-blocking) · Unbound with DNSSEC · Nginx Proxy Manager · Tailscale |
+| Storage | 256 GB NVMe (OS/VMs/Docker) + 1 TB HDD (data) |
+| Documentation | 4 guides + 31 annotated screenshots |
 
-## Key Accomplishments
+---
 
-- Designed and implemented a segmented network with 4 VLANs, each with its own subnet, DHCP scope, and firewall policy -- isolating trusted, lab, IoT, and guest traffic
-- Built and enforced per-VLAN firewall rules on OPNsense, restricting inter-VLAN access based on trust level while maintaining internet connectivity for all segments
-- Deployed a full metrics pipeline (Prometheus, Node Exporter, SNMP Exporter, Grafana) to monitor host performance and network interface traffic across all OPNsense interfaces in real time
-- Integrated SNMP v2c monitoring for OPNsense and relabeled raw interface identifiers to human-readable names (WAN, Trusted, Lab, IoT, Guest) using Prometheus `metric_relabel_configs`
-- Built centralized log aggregation with Loki and Grafana Alloy, collecting Docker container logs via socket discovery and OPNsense firewall logs via UDP syslog -- searchable in Grafana with LogQL
-- Deployed Pi-hole for network-wide DNS ad blocking across all VLANs, with DNS forwarding through OPNsense Unbound (DNSSEC enabled)
-- Configured Nginx Proxy Manager with local proxy hosts, enabling clean internal URLs (`*.homelab.local`) backed by Pi-hole local DNS records
-- Set up Tailscale VPN mesh for secure remote access to the entire homelab from any device
-- Deployed self-hosted services (dashboard, portfolio, game server) on a Docker host with a tiered storage layout (NVMe for OS/containers, HDD for data)
-- Chose Grafana Alloy over Promtail after identifying that Promtail reached end-of-life, demonstrating awareness of tool lifecycle and the ability to evaluate alternatives
+## Contents
 
-## Troubleshooting Highlights
+1. [Why this exists](#why-this-exists)
+2. [Stack layers](#stack-layers)
+3. [Network design](#network-design)
+4. [Services](#services)
+5. [Observability](#observability)
+6. [Hardware and virtual machines](#hardware-and-virtual-machines)
+7. [Storage layout](#storage-layout)
+8. [Reaching the lab](#reaching-the-lab)
+9. [Things that broke, and the fixes](#things-that-broke-and-the-fixes)
+10. [Roadmap](#roadmap)
+11. [Documentation](#documentation)
+12. [Skills exercised](#skills-exercised)
 
-Real problems I encountered and solved during this build:
+---
 
-**Subnet conflict broke all routing.** Both Proxmox bridges (vmbr0 and vmbr1) were on the same `192.168.0.0/24` subnet, causing the host to route traffic to the wrong bridge. Resolved by redesigning the network into two subnets -- WAN on `192.168.0.0/24` and LAN on `10.0.x.0/24`.
+## Why this exists
 
-**VLAN-aware bridge silently dropped traffic.** Enabling VLAN-aware mode on Proxmox's vmbr1 caused OPNsense to stop receiving tagged traffic because no trunk configuration existed on the VM NIC. Fixed by adding explicit trunk definitions for VLANs 10, 20, 30, and 40.
+This is my personal sandbox for infrastructure work. Instead of following tutorials in isolation, I built a lab where the same decisions that matter in production matter here too: address planning, trust boundaries, firewall policy, telemetry, and change documentation.
 
-**Locked myself out of the switch.** While configuring VLANs on the JGS516PE, I accidentally removed the management port from VLAN 1, cutting off all access. Required a physical factory reset to recover. Learned to always verify management access before applying VLAN changes.
+The rule I followed: **change one thing, test it, write it down.** The result is a repo that works as both a build log and a troubleshooting reference — the mistakes are kept on purpose.
 
-**SNMP Exporter returned only scrape-health metrics.** A hand-written 14-line SNMP config started and scraped successfully but produced no real interface data. The fix was extracting the full 61,000-line official default config from the container image, which contained the proper OID-to-metric mappings.
+---
 
-**Syslog logs arrived but were silently discarded.** OPNsense was sending syslog to Alloy, but no logs appeared in Loki. Alloy's logs showed repeated parse errors -- it was expecting RFC5424 format while OPNsense sends BSD/RFC3164. Adding `syslog_format = "rfc3164"` to the Alloy config resolved the issue immediately.
-
-**Pi-hole container failed to build gravity database.** Docker's internal DNS resolver couldn't reach the internet during Pi-hole's first startup, preventing blocklist downloads. Fixed by adding explicit bootstrap DNS servers (`1.1.1.1`, `8.8.8.8`) via the `dns:` directive in docker-compose, separate from Pi-hole's upstream DNS config.
-
-**Root filesystem hit 100% during a service deployment.** Ubuntu Server's installer only allocated 15GB of a 32GB virtual disk by default. Freed space with `docker system prune`, then expanded the logical volume to use the full disk with `lvextend` and `resize2fs`. Added a separate HDD-backed virtual disk for data to implement tiered storage.
-
-## Architecture
-
-```
-                        Internet
-                           |
-                    ISP Router (192.168.0.1)
-                           |
-                 eno1 -> vmbr0 (WAN Bridge)
-                           |
-              +-------------+-------------+
-              |                           |
-     Proxmox Node                  OPNsense VM
-    (192.168.0.50)              WAN: 192.168.0.135
-                                LAN: VLAN Trunk
-                                         |
-                               vtnet1 -> vmbr1
-                             (VLAN-aware bridge)
-                                         |
-                              enp2s0f0 (I350-AM2)
-                                         |
-                            JGS516PE Managed Switch
-                           +------+------+
-                      Port 1          Port 2
-                     (Trunk)        (Access)
-                   T: 10,20,30,40   PVID: 10
-                   U: VLAN 1
-                                         |
-                                     Main PC
-                                  (10.0.10.10)
-
-              +-------- Ubuntu Server VM (16GB RAM) -------+
-              |   tag=20 on vmbr1                          |
-              |   10.0.20.20 (VLAN 20 -- Lab)              |
-              |   scsi0: 32GB NVMe (OS/Docker)             |
-              |   scsi1: 200GB HDD  (data)                 |
-              |                                            |
-              |   Metrics:                                 |
-              |   |-- Prometheus (9090)                    |
-              |   |-- Node Exporter (9100)                 |
-              |   |-- SNMP Exporter (9116)                 |
-              |   +-- Grafana (3000)                       |
-              |                                            |
-              |   Logs:                                    |
-              |   |-- Loki (3100)                          |
-              |   +-- Grafana Alloy (12345, 5514/udp)      |
-              |                                            |
-              |   Availability:                            |
-              |   +-- Uptime Kuma (3001)                   |
-              |                                            |
-              |   Services:                                |
-              |   |-- Pi-hole (53, 8080)                   |
-              |   |-- Homepage (3002)                      |
-              |   |-- Portfolio (8090)                     |
-              |   |-- Nginx Proxy Manager (80, 443, 81)   |
-              |   +-- Minecraft (25565)                    |
-              |                                            |
-              |   Management:                              |
-              |   +-- Portainer (9000)                     |
-              +--------------------------------------------+
-
-              Remote Access: Tailscale VPN
-```
-
-## VLAN Segmentation
-
-| VLAN ID | Name | Subnet | Gateway | Purpose | Status |
-|---------|------|--------|---------|---------|--------|
-| 1 | Switch Mgmt | 192.168.0.0/24 | N/A | Switch management (untagged) | Working |
-| 10 | Trusted | 10.0.10.0/24 | 10.0.10.1 | Personal devices | Working |
-| 20 | Lab | 10.0.20.0/24 | 10.0.20.1 | Lab VMs and services | Working |
-| 30 | IoT | 10.0.30.0/24 | 10.0.30.1 | Smart home devices | Working |
-| 40 | Guest | 10.0.40.0/24 | 10.0.40.1 | Guest/untrusted devices | Working |
-| 50 | Security Cams | 10.0.50.0/24 | 10.0.50.1 | Future camera network | Planned |
-
-## Firewall Policy
-
-| VLAN | Internet | Trusted | Lab | IoT | Guest | Firewall Mgmt |
-|------|----------|---------|-----|-----|-------|---------------|
-| Trusted (10) | Allow | -- | Allow | Allow | Allow | Allow |
-| Lab (20) | Allow | Allow | -- | Block | Block | Allow |
-| IoT (30) | Allow | Block | Block | -- | Block | Block |
-| Guest (40) | Allow | Block | Block | Block | -- | Block |
-
-## DNS Architecture
-
-All network devices use Pi-hole as their DNS server. Pi-hole blocks ads and trackers at the DNS level, then forwards legitimate queries to OPNsense's Unbound resolver (which validates with DNSSEC) before reaching the internet.
+## Stack layers
 
 ```
-Client Device --> Pi-hole (10.0.20.20:53) --> OPNsense Unbound (10.0.20.1, DNSSEC) --> Internet
+┌─ Physical ────────────────────────────────────────────────────────────┐
+│  ISP router → EliteDesk (eno1 + I350-AM2) → JGS516PE managed switch  │
+│  UPS: CyberPower CP1500AVR                                           │
+└───────────────────────────────────────────────────────────────────────┘
+                              │
+┌─ Virtualization (Proxmox VE) ─────────────────────────────────────────┐
+│  vmbr0 = WAN bridge 192.168.0.0/24    vmbr1 = VLAN-aware LAN bridge   │
+│  VM 101 OPNsense: vtnet0 → vmbr0 (WAN), vtnet1 → vmbr1 (trunk)        │
+│  VM 100 ubuntu-server: net0 → vmbr1, tag=20 (Lab access port)        │
+└───────────────────────────────────────────────────────────────────────┘
+                              │
+┌─ Network ─────────────────────────────────────────────────────────────┐
+│  VLAN 10 Trusted │ VLAN 20 Lab │ VLAN 30 IoT │ VLAN 40 Guest         │
+│  VLAN 1 switch mgmt (untagged) · VLAN 50 cams (planned)               │
+│  Client → Pi-hole → OPNsense Unbound (DNSSEC) → Internet             │
+└───────────────────────────────────────────────────────────────────────┘
+                              │
+┌─ Workloads (Docker on VM 100) ────────────────────────────────────────┐
+│  Metrics      Prometheus 9090 · Node Exporter 9100 · SNMP Exp. 9116   │
+│  Logs         Loki 3100 · Alloy 12345 + UDP 5514                     │
+│  Availability Uptime Kuma 3001                                       │
+│  Services     Pi-hole 53/8080 · Homepage 3002 · Portfolio 8090       │
+│               NPM 80/443/81 · Minecraft 25565 · Portainer 9000       │
+└───────────────────────────────────────────────────────────────────────┘
+                              │
+        Remote access: Tailscale mesh · Local URLs: *.homelab.local
 ```
 
-Pi-hole also serves local DNS records for `*.homelab.local` domains, which point to Nginx Proxy Manager for clean internal URLs.
+---
 
-## Hardware
+## Network design
 
-| Component | Details |
-|-----------|---------|
-| Server | HP EliteDesk G4 600 (Intel i5-8500, 32GB RAM) |
+The lab uses **two subnets on purpose**. The ISP router and OPNsense WAN share `192.168.0.0/24`; everything behind the firewall lives in `10.0.x.0/24`. Putting both sides on one subnet caused routing conflicts in Proxmox, so the WAN/LAN split is a hard rule here.
+
+| VLAN | Name | Subnet | Gateway | Role | State |
+|---:|---|---|---|---|---|
+| 1 | Switch Mgmt | `192.168.0.0/24` | — | Untagged management (hardware limitation) | Active |
+| 10 | Trusted | `10.0.10.0/24` | `10.0.10.1` | Personal devices, full access | Active |
+| 20 | Lab | `10.0.20.0/24` | `10.0.20.1` | VMs, monitoring, services | Active |
+| 30 | IoT | `10.0.30.0/24` | `10.0.30.1` | Internet only | Active |
+| 40 | Guest | `10.0.40.0/24` | `10.0.40.1` | Fully isolated | Active |
+| 50 | Security Cams | `10.0.50.0/24` | `10.0.50.1` | Future camera segment | Planned |
+
+Policy in one line: **Trusted → everything; Lab → Trusted + management, no IoT/Guest; IoT and Guest → internet only.** OPNsense rules evaluate inbound on each interface, and management access is granted explicitly via "This Firewall" rules.
+
+The switch trunk (port 1) tags VLANs 10/20/30/40 and leaves VLAN 1 untagged; port 2 is an access port on VLAN 10 with PVID 10. See [network-architecture.md](docs/network-architecture.md) for interface mappings, rule order, and metric/log flows.
+
+---
+
+## Services
+
+| Service | Endpoint | Why it is here |
+|---|---|---|
+| Pi-hole | `:53`, `:8080` | Network-wide ad/tracker blocking; local DNS for `*.homelab.local` |
+| Unbound (OPNsense) | `10.0.20.1` | Upstream DNS with DNSSEC validation |
+| Nginx Proxy Manager | `:80`, `:443`, `:81` | Clean internal hostnames for every service |
+| Homepage | `:3002` | Single dashboard with live service status |
+| Portfolio | `:8090` | Self-hosted personal site |
+| Minecraft | `:25565` | Modded Forge server (1.20.1) on the HDD-backed disk |
+| Portainer | `:9000` | Container management UI |
+| Tailscale | mesh | Remote access without port forwarding |
+
+---
+
+## Observability
+
+Two of the three observability pillars are implemented — metrics and logs — with availability checks on top.
+
+- **Metrics:** Prometheus scrapes itself, Node Exporter, and OPNsense through SNMP Exporter (SNMP v2c). Raw interface IDs are rewritten into friendly names (`WAN`, `Trusted`, `Lab`, `IoT`, `Guest`) with `metric_relabel_configs`.
+- **Logs:** Alloy discovers Docker containers through the socket and receives OPNsense syslog over UDP 5514 parsed as RFC3164; everything lands in Loki and is queried with LogQL in Grafana.
+- **Dashboards:** Node Exporter Full (ID 1860), a custom OPNsense interface panel, and a custom Docker log panel.
+- **Availability:** Uptime Kuma checks Grafana, Node Exporter, Prometheus, OPNsense, Proxmox, Loki, and Alloy every 60 seconds.
+
+---
+
+## Hardware and virtual machines
+
+| Part | Detail |
+|---|---|
+| Server | HP EliteDesk G4 600 — Intel i5-8500, 32 GB RAM |
 | Hypervisor | Proxmox VE 9.1.7 |
 | NIC | 10Gtek Intel I350-AM2 dual-port PCIe |
-| Storage | Samsung 970 Evo NVMe (256GB, OS + VMs) + 1TB WD HDD (VM disks + data) |
-| Switch | Netgear JGS516PE 16-port managed PoE |
+| Switch | Netgear JGS516PE, 16-port managed PoE |
+| Storage | Samsung 970 Evo 256 GB NVMe + 1 TB WD HDD |
 | UPS | CyberPower CP1500AVR |
 
-## Virtual Machines
+| VM | OS | Network | Address | RAM | Role |
+|---:|---|---|---|---:|---|
+| 100 | Ubuntu Server 24.04 LTS | VLAN 20 (`tag=20`) | `10.0.20.20` | 16 GB | Docker host, all services, monitoring |
+| 101 | OPNsense 25.1 | Trunk 10/20/30/40 | `10.0.10.1` (LAN) | 2 GB | Firewall, router, DHCP, DNS |
 
-| VM ID | Name | OS | VLAN | IP | RAM | Storage | Purpose |
-|-------|------|----|------|----|----|---------|--------|
-| 100 | ubuntu-server | Ubuntu Server 24.04 LTS | 20 (Lab) | 10.0.20.20 | 16 GB | 32GB NVMe + 200GB HDD | Docker host, monitoring + services |
-| 101 | OPNsense | OPNsense 25.1 | Trunk (10,20,30,40) | 10.0.10.1 (Trusted) | 2 GB | 16GB NVMe | Firewall, router, DHCP, DNS |
+---
 
-## Monitoring & Observability Stack
+## Storage layout
 
-The monitoring stack implements two of the three pillars of observability (metrics and logs), running as Docker containers on the Ubuntu Server VM.
+| Disk | Proxmox storage | VM mount | Purpose |
+|---|---|---|---|
+| `scsi0` — 32 GB NVMe | `local-lvm` | `/` (30 GB LV) | OS, Docker engine, container configs |
+| `scsi1` — 200 GB HDD | `hdd-storage` | `/mnt/data` | Game/data workloads |
 
-### Metrics Pipeline
-| Component | Port | Purpose |
-|-----------|------|---------|
-| Prometheus | 9090 | Metrics scraping and storage (30-day retention) |
-| Node Exporter | 9100 | Linux host metrics (CPU, RAM, disk, network) |
-| SNMP Exporter | 9116 | OPNsense network interface metrics via SNMP v2c |
-| Grafana | 3000 | Dashboard visualization for metrics and logs |
+NVMe handles the random I/O of the OS and containers; the HDD handles larger, mostly sequential data. This split was added after the root filesystem filled up during an early deployment (see below).
 
-### Logs Pipeline
-| Component | Port | Purpose |
-|-----------|------|---------|
-| Loki | 3100 | Log aggregation and storage (7-day retention) |
-| Grafana Alloy | 12345 | Log collection agent -- Docker discovery + OPNsense syslog (UDP 5514) |
+---
 
-### Availability
-| Component | Port | Purpose |
-|-----------|------|---------|
-| Uptime Kuma | 3001 | Service availability monitoring |
+## Reaching the lab
 
-### Grafana Dashboards
-- **Node Exporter Full** -- imported (ID 1860), Linux host metrics
-- **OPNsense Monitoring** -- custom, 4 panels: per-interface traffic (in/out), interface count, SNMP scrape time. Interface names relabeled from raw IDs to friendly names (WAN, Trusted, Lab, IoT, Guest) via Prometheus `metric_relabel_configs`
-- **Docker Logs** -- custom, 3 panels: live container log stream, filtered error logs, log volume by container
+| Method | Use case | Example |
+|---|---|---|
+| Local IP:port | From the home network | `http://10.0.20.20:3000` |
+| Local DNS | Clean names via Pi-hole + NPM | `http://grafana.homelab.local` |
+| Tailscale | Remote access from anywhere | Tailscale IP / MagicDNS |
 
-## Self-Hosted Services
+No public exposure is required for the lab itself.
 
-| Service | Port | Purpose |
-|---------|------|---------|
-| Pi-hole | 53, 8080 | Network-wide DNS ad blocking for all VLANs |
-| Homepage | 3002 | Internal services dashboard with live status |
-| Portfolio | 8090 | Personal portfolio website (local/self-hosted) |
-| Nginx Proxy Manager | 80, 443, 81 | Reverse proxy -- local proxy hosts for `*.homelab.local` |
-| Minecraft | 25565 | Modded Minecraft server (Forge 1.20.1) |
-| Portainer | 9000 | Docker container management UI |
+---
 
-## Storage Architecture
+## Things that broke, and the fixes
 
-| Disk | Proxmox Storage | Size | VM Mount | Purpose |
-|------|----------------|------|----------|---------|
-| scsi0 | local-lvm (NVMe) | 32GB | / (30GB LV) | OS, Docker engine, container configs |
-| scsi1 | hdd-storage (1TB HDD) | 200GB | /mnt/data | Service/game data |
+| Symptom | Root cause | Fix |
+|---|---|---|
+| All routing broken | vmbr0 and vmbr1 both on `192.168.0.0/24` | Split WAN/LAN into two subnets |
+| OPNsense stopped seeing tagged traffic | VLAN-aware bridge with no trunk on the VM NIC | Added `trunks=10;20;30;40` to `net1` |
+| Locked out of the switch | Management port removed from VLAN 1 | Factory reset; verify management access before VLAN changes |
+| SNMP Exporter returned only health metrics | Hand-written 14-line config lacked OID mappings | Extracted the official ~61k-line `if_mib` config from the image |
+| Syslog arrived but no logs in Loki | Alloy expected RFC5424, OPNsense sends RFC3164 | `syslog_format = "rfc3164"` |
+| Pi-hole could not build gravity DB | Docker DNS could not reach the internet at first boot | Bootstrap DNS `1.1.1.1`/`8.8.8.8` via `dns:` in compose |
+| Root filesystem at 100% | Installer used only 15 GB of a 32 GB disk | `docker system prune`, then `lvextend` + `resize2fs`; added HDD disk |
 
-NVMe handles OS and Docker for fast random I/O. The HDD handles larger data workloads that don't need SSD performance.
+The full write-ups are in [lessons-learned.md](docs/lessons-learned.md).
 
-## Access Methods
+---
 
-| Method | What it provides | Example |
-|--------|-----------------|--------|
-| Local IP:port | Direct access from home network | `http://10.0.20.20:3000` |
-| Local DNS (`*.homelab.local`) | Clean URLs via Pi-hole + NPM | `http://grafana.homelab.local` |
-| Tailscale | Remote access from anywhere | Tailscale node IP / MagicDNS |
+## Roadmap
 
-## Build Progress
+**Done:** Proxmox, Ubuntu VM, Docker/Portainer, OPNsense, VLAN segmentation, firewall lockdown, metrics, SNMP, log aggregation, Pi-hole, Homepage, portfolio, NPM, Tailscale, Minecraft.
 
-- [x] Proxmox VE installation and configuration
-- [x] Ubuntu Server VM with static networking
-- [x] Docker and Portainer deployment
-- [x] OPNsense VM -- firewall, routing, DHCP, DNS
-- [x] VLAN segmentation (802.1Q) on switch and OPNsense
-- [x] VLAN-aware bridge with trunk/access port config
-- [x] Inter-VLAN routing verified
-- [x] Firewall rule lockdown (per-VLAN restrictive policies)
-- [x] Monitoring stack (Prometheus + Node Exporter + Grafana + Uptime Kuma)
-- [x] SNMP monitoring -- OPNsense interface metrics via SNMP Exporter
-- [x] Log aggregation -- Loki + Grafana Alloy (Docker logs + OPNsense syslog)
-- [x] Pi-hole DNS ad blocking (network-wide, all VLANs)
-- [x] Homepage internal dashboard
-- [x] Portfolio website (self-hosted)
-- [x] Nginx Proxy Manager with local proxy hosts
-- [x] Tailscale VPN for remote access
-- [x] Minecraft game server (HDD-backed, Tailscale access)
-- [ ] Active Directory lab rebuild
-- [ ] Jellyfin media server
-- [ ] Ansible infrastructure automation
-- [ ] Wazuh SIEM
+**Next:** Active Directory lab inside Proxmox · Jellyfin · Ansible automation · Wazuh SIEM.
+
+Phase-by-phase detail lives in [build-phases.md](docs/build-phases.md).
+
+---
 
 ## Documentation
 
-| Document | Description |
-|----------|-------------|
-| [Build Phases](docs/build-phases.md) | Detailed walkthrough of each build phase |
-| [Network Architecture](docs/network-architecture.md) | Complete network topology and design decisions |
-| [Lessons Learned](docs/lessons-learned.md) | Troubleshooting experiences and key takeaways |
-| [Screenshots](screenshots/) | Annotated screenshots of major components |
-| [Screenshot Index](docs/screenshots-index.md) | Quick-reference index of all 31 screenshots |
+| File | What you'll find |
+|---|---|
+| [docs/build-phases.md](docs/build-phases.md) | Every build phase, status, and key configuration details |
+| [docs/network-architecture.md](docs/network-architecture.md) | Topology, VLAN table, interface assignments, firewall rules, data flows |
+| [docs/lessons-learned.md](docs/lessons-learned.md) | Troubleshooting notes and design takeaways |
+| [docs/screenshots-index.md](docs/screenshots-index.md) | Index of all 31 captures |
+| [screenshots/README.md](screenshots/README.md) | Annotated descriptions of each capture |
 
-## Skills Demonstrated
+---
 
-- Bare-metal hypervisor deployment (Proxmox VE)
-- Virtual machine provisioning and management
-- Network segmentation with 802.1Q VLANs
-- Firewall configuration and stateful rule management (OPNsense/pf)
-- Per-VLAN security policies with inter-VLAN traffic control
-- DHCP and DNS server administration
-- DNS sinkhole deployment (Pi-hole) with upstream DNSSEC validation
-- Linux server administration (Ubuntu Server 24.04)
-- Docker containerization and Portainer management
-- Infrastructure monitoring with Prometheus and Grafana
-- SNMP network monitoring (v2c, OID mapping, MIB configuration)
-- Centralized log aggregation with Grafana Loki
-- Telemetry collection with Grafana Alloy (Docker discovery + syslog)
-- Syslog integration for firewall log visibility
-- LogQL and PromQL query writing
-- Reverse proxy configuration (Nginx Proxy Manager)
-- Secure remote access (Tailscale VPN mesh)
-- Managed switch configuration (trunk/access ports, PVID)
-- Two-subnet network architecture (WAN/LAN separation)
-- Hypervisor-level virtual networking (VLAN-aware bridges, trunk/access VM ports)
-- Game server hosting and modpack deployment (Minecraft Forge)
-- Tiered storage architecture (NVMe for OS/Docker, HDD for data)
-- LVM disk management and filesystem expansion
-- Systematic troubleshooting and root cause analysis
+## Skills exercised
+
+Bare-metal virtualization · VM provisioning · 802.1Q VLANs · stateful firewall policy · DNS/DHCP administration · DNSSEC · Linux server administration · Docker · Prometheus/Grafana · SNMP · Loki/Alloy · LogQL/PromQL · reverse proxying · Tailscale · managed switch configuration · VLAN-aware bridges · tiered storage · LVM expansion · systematic troubleshooting.
+
+---
 
 ## About
 
-Built by **Alexandr Tuceac (nkv-alex)** as a personal homelab for learning and experimentation.
+Built and maintained by **Alexandr Tuceac (nkv-alex)** as a personal homelab for learning, experimentation, and documentation.
 
 - GitHub: [github.com/nkv-alex](https://github.com/nkv-alex)
-- Contact: nakinov72@gmail.com
+- Email: nakinov72@gmail.com
 
 ---
 Signed-off-by: Alexandr Tuceac <nakinov72@gmail.com>
