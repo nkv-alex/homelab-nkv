@@ -1,0 +1,13 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local secrets and environment files
+.env
+*.key
+*.pem
+
+---
+Signed-off-by: Alexandr Tuceac <nakinov72@gmail.com>
